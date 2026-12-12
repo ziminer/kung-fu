@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Kung Fu</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #14110f; --panel: #211c18; --line: #3a322b; --text: #efe6d8; --muted: #9c8f7e;
+    --p1: #f05a3c; --p2: #4ca8f0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    display: flex; flex-direction: column; align-items: center; padding: 16px;
+  }
+  #wrap { width: 100%; max-width: 1152px; display: flex; flex-direction: column; align-items: center; }
+  #game { width: 384px; }
+  canvas {
+    display: block; width: 100%; height: auto; border: 2px solid var(--line); background: #000;
+    image-rendering: pixelated; image-rendering: crisp-edges;
+  }
+  #hud { display: grid; grid-template-columns: 1fr minmax(170px, 0.9fr) 1fr; gap: 10px; margin-top: 10px; }
+  .panel { background: var(--panel); border: 2px solid var(--line); padding: 10px 12px; min-height: 168px; }
+  .panel.p1 { border-top-color: var(--p1); }
+  .panel.p2 { border-top-color: var(--p2); }
+  .panel h2 {
+    margin: 0 0 8px; font-size: 13px; letter-spacing: 0.06em; text-transform: uppercase;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .role { font-size: 11px; padding: 1px 7px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .role.atk { color: #ffd28a; border-color: #6b5326; }
+  .role.def { color: #a8e0c0; border-color: #2c5a44; }
+  .keys { display: grid; grid-template-columns: auto 1fr; gap: 5px 10px; align-items: center; font-size: 12.5px; }
+  .keys .hint { color: var(--muted); font-size: 11px; }
+  kbd {
+    display: inline-block; min-width: 24px; text-align: center; padding: 1px 6px; font: inherit; font-weight: 700;
+    background: #2e2721; border: 1px solid #4a4037; border-bottom-width: 3px;
+  }
+  .locked { display: flex; align-items: center; justify-content: center; height: 116px; font-weight: 700; letter-spacing: 0.15em; color: var(--muted); }
+  .waiting { color: var(--muted); font-size: 12.5px; padding-top: 4px; }
+  #log { font-size: 11.5px; color: var(--muted); overflow: hidden; }
+  #log h2 { color: var(--text); }
+  #log ol { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+  #log li:first-child { color: var(--text); }
+  #log b.p1 { color: var(--p1); } #log b.p2 { color: var(--p2); }
+  @media (max-width: 720px) { #hud { grid-template-columns: 1fr 1fr; } #log { grid-column: 1 / -1; order: 3; min-height: 0; } }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="game">
+    <canvas id="c"></canvas>
+    <div id="hud">
+      <div class="panel p1" id="panel0"></div>
+      <div class="panel" id="log"><h2>Last turns</h2><ol id="logList"></ol></div>
+      <div class="panel p2" id="panel1"></div>
+    </div>
+  </div>
+</div>
+
+<script src="sprites.js"></script>
+<script>
+'use strict';
+
+// ---------------------------------------------------------------- tuning
+const MAX_HP = 100;
+const DMG_HIT = 15;      // an attack that lands
+const DMG_COUNTER = 20;  // a correct counter, dealt to the attacker
+const TURN_MS = 1700, IMPACT = 0.34, FPS = 15;
+const END_DOWN = 1.3;    // a turn with a knockdown runs this much longer, for the get-up
+
+// Physical key positions (layout independent). Each player has a column of
+// high / mid / low keys plus two block keys beside it.
+const KEYS = [
+  { KeyQ: 'high', KeyA: 'mid', KeyZ: 'low', KeyW: 'block', KeyS: 'blockLow' },
+  { KeyU: 'high', KeyJ: 'mid', KeyM: 'low', KeyI: 'block', KeyK: 'blockLow' },
+];
+const KEY_LABEL = [
+  { high: 'Q', mid: 'A', low: 'Z', block: 'W', blockLow: 'S' },
+  { high: 'U', mid: 'J', low: 'M', block: 'I', blockLow: 'K' },
+];
+const PCOL = [C('#f05a3c'), C('#4ca8f0')];
+
+// ---------------------------------------------------------------- rules
+// atk: 'high' | 'mid' | 'low'
+// def: 'block' | 'blockLow' | 'high' | 'mid' | 'low'  (the last three are counters)
+// returns 'hit' (defender hurt), 'blocked', or 'countered' (attacker hurt)
+function resolve(atk, def) {
+  if (def === 'block') return atk === 'low' ? 'hit' : 'blocked';
+  if (def === 'blockLow') return atk === 'high' ? 'hit' : 'blocked';
+  return def === atk ? 'countered' : 'hit';
+}
+const isBlock = m => m === 'block' || m === 'blockLow';
+const defName = m => m === 'block' ? 'block' : m === 'blockLow' ? 'block low' : 'counter ' + m;
+
+// ---------------------------------------------------------------- stage and state
+const VW = 384, VH = 216, GY = 176, K = VW / 960;     // K: pixels per pose unit
+const HOME = [330, 630], DIR = [1, -1];               // in pose units
+const canvas = document.getElementById('c');
+const px = new Px(canvas, VW, VH), mask = new Uint8Array(VW * VH);
+
+const S = {
+  phase: 'title',          // title | choose | select | locked | resolve | over
+  pick: [0, 1],            // index into CAST for each player
+  ready: [false, false],
+  hp: [MAX_HP, MAX_HP],
+  shownHp: [MAX_HP, MAX_HP],
+  attacker: 0,
+  turn: 1,
+  choice: [null, null],
+  anim: null,
+  rest: [{ pose: POSES.idle, off: 0 }, { pose: POSES.idle, off: 0 }],
+  banner: null,
+  burst: null,
+  sparks: [],
+  shake: 0,
+  winner: -1,
+  log: [],
+};
+const who = i => CAST[S.pick[i]];
+const pname = i => who(i).name;
+const zx = i => who(i).z;                 // horizontal scale of a fighter
+const zy = i => who(i).z * who(i).sy;     // vertical scale
+
+function toChoose() {
+  S.phase = 'choose'; S.ready = [false, false]; S.anim = null; S.banner = null; S.winner = -1; S.log = [];
+  S.hp = [MAX_HP, MAX_HP]; S.rest = [{ pose: POSES.idle, off: 0 }, { pose: POSES.idle, off: 0 }];
+  renderHud();
+}
+function startMatch() {
+  S.hp = [MAX_HP, MAX_HP]; S.shownHp = [MAX_HP, MAX_HP]; S.attacker = 0; S.turn = 1; S.choice = [null, null];
+  S.phase = 'select';
+  renderHud();
+}
+
+// ---------------------------------------------------------------- input
+window.addEventListener('keydown', e => {
+  if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (S.phase === 'title' || S.phase === 'over') {
+    if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); toChoose(); }
+    return;
+  }
+  if (S.phase === 'choose') {
+    for (let p = 0; p < 2; p++) {
+      const move = KEYS[p][e.code];
+      if (!move) continue;
+      e.preventDefault();
+      if (move === 'mid') S.ready[p] = !S.ready[p];
+      else if (!S.ready[p] && (move === 'high' || move === 'low')) S.pick[p] = (S.pick[p] + (move === 'low' ? 1 : CAST.length - 1)) % CAST.length;
+    }
+    if (S.ready[0] && S.ready[1]) { S.phase = 'starting'; setTimeout(startMatch, 600); }
+    renderHud();
+    return;
+  }
+  if (S.phase !== 'select') return;
+  for (let p = 0; p < 2; p++) {
+    const move = KEYS[p][e.code];
+    if (!move || S.choice[p]) continue;
+    if (p === S.attacker && isBlock(move)) continue;   // attackers can't block
+    S.choice[p] = move;
+    e.preventDefault();
+  }
+  if (S.choice[0] && S.choice[1]) { S.phase = 'locked'; setTimeout(beginResolve, 450); }
+  renderHud();
+});
+
+// ---------------------------------------------------------------- turn resolution
+const smooth = t => t * t * (3 - 2 * t);
+// keyframes: [[time, pose, offsetTowardOpponent, lift], ...]; lift is height off the ground in pose units
+function sample(kfs, t) {
+  if (t <= kfs[0][0]) return { pose: kfs[0][1], off: kfs[0][2], lift: kfs[0][3] || 0 };
+  for (let i = 1; i < kfs.length; i++) {
+    if (t <= kfs[i][0]) {
+      const [t0, p0, o0, l0 = 0] = kfs[i - 1], [t1, p1, o1, l1 = 0] = kfs[i];
+      const u = smooth((t - t0) / (t1 - t0));
+      return { pose: mixPose(p0, p1, u), off: lerp(o0, o1, u), lift: lerp(l0, l1, u) };
+    }
+  }
+  const l = kfs[kfs.length - 1];
+  return { pose: l[1], off: l[2], lift: l[3] || 0 };
+}
+// Animation progress (in turn units) after ms of real time. A counter plays in slow motion as the attack
+// comes in, freezes on the clash (hit-stop), then eases back to full speed as the attacker is launched.
+const COUNTER_TIME = [[0.27, 1], [IMPACT, 0.35], { hold: 220 }, [0.44, 0.45], [Infinity, 1]];
+function progress(an, ms) {
+  let t = 0;
+  for (const seg of an.timing) {
+    if (seg.hold) { if (ms <= seg.hold) return t; ms -= seg.hold; continue; }
+    const [tEnd, speed] = seg, span = (tEnd - t) * TURN_MS / speed;
+    if (ms <= span) return t + ms * speed / TURN_MS;
+    ms -= span; t = tEnd;
+  }
+  return t;
+}
+// how far into the counter's dramatic moment we are, 0..1
+const dramaAt = t => t < 0.25 ? 0 : t < 0.30 ? (t - 0.25) / 0.05 : t < 0.46 ? 1 : t < 0.56 ? 1 - (t - 0.46) / 0.10 : 0;
+
+// A strike pose re-aimed at where that level actually is on a taller or shorter target.
+function aimed(level, self, target) {
+  const du = Math.max(-80, Math.min(80, LEVEL_Y[level] * (zy(target) / zy(self) - 1)));
+  const p = mixPose(POSES[level], POSES[level], 0);
+  if (level === 'low') { p.footF[1] = Math.min(-8, p.footF[1] + du); p.kneeF[1] += du * 0.5; }
+  else { p.handF[1] += du; p.elbowF[1] += du * 0.5; }
+  return p;
+}
+
+function beginResolve() {
+  const a = S.attacker, d = 1 - a;
+  const atk = S.choice[a], def = S.choice[d];
+  const outcome = resolve(atk, def);
+  const target = outcome === 'hit' ? d : outcome === 'countered' ? a : -1;
+  const dmg = outcome === 'hit' ? DMG_HIT : outcome === 'countered' ? DMG_COUNTER : 0;
+  const ko = target >= 0 && S.hp[target] - dmg <= 0;
+
+  // lunge distance and counter step depend on each fighter's reach
+  const STEP = 274 - 102 * zx(a), CO = 20 + 102 * (zx(a) - zx(d));
+  const P = POSES, A = aimed(atk, a, d), D = isBlock(def) ? P[def] : aimed(def, d, a);
+  const wind = atk === 'high' ? P.windHigh : atk === 'mid' ? P.windMid : P.windLow;
+  const hurtOf = l => l === 'high' ? P.hurt : l === 'mid' ? P.hurtMid : P.hurtLow;
+  // every attack: lean back, dash in over two strides, wind up, then the strike lands at IMPACT
+  const approach = [[0, P.idle, 0], [0.07, wind, -8], [0.15, P.dashA, STEP * 0.35], [0.22, P.dashB, STEP * 0.7], [0.30, wind, STEP * 0.92]];
+  // a sweep puts its victim on the floor: legs go, they land and bounce, lie there while the other fighter
+  // resets, then get up. from: where they are standing; t0: when the sweep connects.
+  const down = (from, t0) => [[t0, P.hurtLow, from], [t0 + 0.1, P.koAir, from - 26, 14], [t0 + 0.22, P.ko, from - 52, 0],
+    [t0 + 0.28, P.ko, from - 54, 4], [t0 + 0.34, P.ko, from - 56, 0], [1, P.ko, from - 56, 0]];
+  const knockdown = !ko && (outcome === 'countered' || (target >= 0 && atk === 'low'));
+  const kfs = [null, null];
+  if (outcome === 'countered') {
+    // the attacker is launched high and far, crashes down, bounces, and (unless knocked out) gets up
+    const h = hurtOf(def), from = STEP - 6, land = from - 118;
+    const launch = def === 'low' && !ko ? down(STEP - 14, IMPACT + 0.02)
+      : [[IMPACT + 0.02, h, from], [0.40, P.koAir, from - 34, 34], [0.50, P.koAir, from - 84, 24], [0.58, P.ko, land + 6, 0],
+         [0.63, P.ko, land + 2, 8], [0.68, P.ko, land, 0], [1, P.ko, land, 0]];
+    const rise = def === 'low' ? STEP - 70 : land;
+    kfs[a] = [...approach, ...launch, ...(ko ? [] : [[1.07, P.sitUp, rise], [1.15, P.kneel, rise - 14], [1.22, P.idle, STEP * 0.4, 10], [END_DOWN, P.idle, 0]])];
+    // the defender reads it: drops under the attack in slow motion, then drives through with a full follow-through
+    kfs[d] = [[0, P.idle, 0], [0.24, P.idle, 0], [0.29, mixPose(P.idle, P.blockLow, 0.7), -10], [IMPACT, D, CO + 18], [0.46, D, CO + 24],
+      [0.6, D, CO + 20], [0.72, P.idle, CO + 8], [0.86, P.idle, CO * 0.4, 10], [1, P.idle, 0]];
+  } else {
+    // strike overshoots, settles, then the attacker hops back out
+    kfs[a] = [...approach, [0.34, A, STEP + 6], [0.46, A, STEP], [0.58, P.idle, STEP - 8], [0.72, P.idle, STEP * 0.6, 14], [0.86, P.idle, STEP * 0.2, 10], [1, P.idle, 0]];
+    const guard = isBlock(def) ? D : mixPose(P.idle, D, 0.55);   // a failed counter is caught mid-swing
+    const brace = [[0, P.idle, 0], [0.18, P.idle, 0], [0.28, guard, 0], [0.34, guard, 0]];
+    const h = hurtOf(atk);
+    kfs[d] = outcome === 'blocked' ? [...brace, [0.40, guard, -18], [0.62, guard, -20], [0.84, P.idle, -8], [1, P.idle, 0]]
+      : ko ? [...brace, [0.40, h, -20], [0.54, P.koAir, -80, 30], [0.70, P.ko, -130, 0], [0.76, P.ko, -134, 6], [0.83, P.ko, -136, 0]]
+      : atk === 'low' ? [...brace, ...down(-14, 0.40), [1.07, P.sitUp, -70], [1.16, P.kneel, -46], [END_DOWN, P.idle, 0]]
+      : [...brace, [0.40, h, -26], [0.6, h, -44], [0.82, P.idle, -22], [1, P.idle, 0]];
+  }
+  const clash = outcome === 'countered' ? [(HOME[a] + DIR[a] * (STEP + 8)) * K, GY + LEVEL_Y[def] * zy(a) * K] : null;
+  S.anim = { start: performance.now(), end: knockdown ? END_DOWN : 1, timing: clash ? COUNTER_TIME : [[Infinity, 1]], clash, kfs, outcome, target, dmg, ko, atk, def, a, d, STEP, impacted: false };
+  S.phase = 'resolve';
+  renderHud();
+}
+
+function impact(an, now) {
+  const { a, d, atk, def, outcome, target, dmg } = an;
+  let x, y, color, text;
+  if (outcome === 'countered') {
+    x = (HOME[a] + DIR[a] * (an.STEP + 8)) * K; y = GY + LEVEL_Y[def] * zy(a) * K;
+    color = C('#f8e080'); text = 'COUNTER!';
+  } else {
+    x = (HOME[d] + DIR[d] * 26 * zx(d)) * K; y = GY + LEVEL_Y[atk] * zy(d) * K;
+    color = outcome === 'hit' ? C('#ff8a5c') : C('#cfe0f0');
+    text = outcome === 'hit' ? 'HIT!' : 'BLOCKED';
+  }
+  const big = outcome === 'countered';
+  if (target >= 0) { S.hp[target] = Math.max(0, S.hp[target] - dmg); S.shake = big ? 11 : 6; S.flash = now; S.flashBig = big; }
+  if (big) S.punch = now;
+  S.burst = { x, y, t0: now, color, big };
+  const n = outcome === 'blocked' ? 6 : big ? 30 : 14;
+  for (let i = 0; i < n; i++) {
+    const ang = Math.random() * Math.PI * 2, sp = 0.6 + Math.random() * (outcome === 'blocked' ? 1.4 : big ? 4.2 : 2.6);
+    S.sparks.push({ x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 0.6, life: 1, color: big && i % 3 === 0 ? WHITE : color });
+  }
+  S.banner = {
+    text, color, t0: now, big,
+    sub: `${pname(a)} ${atk} - ${pname(d)} ${defName(def)}`,
+    dmg: target >= 0 ? { who: target, amount: dmg } : null,
+  };
+  const res = outcome === 'hit' ? `hit, P${d + 1} −${dmg}` : outcome === 'countered' ? `countered, P${a + 1} −${dmg}` : 'blocked';
+  S.log.unshift({ turn: S.turn, a, d, atk, def, res });
+  S.log.length = Math.min(S.log.length, 5);
+  renderHud();
+}
+
+function endTurn(an) {
+  for (let i = 0; i < 2; i++) { const l = an.kfs[i][an.kfs[i].length - 1]; S.rest[i] = { pose: l[1], off: l[2] }; }
+  S.anim = null;
+  S.choice = [null, null];
+  if (an.ko) { S.winner = 1 - an.target; S.phase = 'over'; }
+  else { S.attacker = 1 - S.attacker; S.turn++; S.phase = 'select'; }
+  renderHud();
+}
+
+// ---------------------------------------------------------------- side panels (DOM)
+function renderHud() {
+  for (let p = 0; p < 2; p++) {
+    const el = document.getElementById('panel' + p), k = KEY_LABEL[p];
+    const fighting = ['select', 'locked', 'resolve'].includes(S.phase), atk = p === S.attacker;
+    const role = fighting ? `<span class="role ${atk ? 'atk' : 'def'}">${atk ? 'Attacking' : 'Defending'}</span>` : '';
+    const title = S.phase === 'title' ? `Player ${p + 1}` : `P${p + 1} · ${pname(p)}`;
+    let body;
+    if (S.phase === 'title' || S.phase === 'over') {
+      body = `<div class="waiting">Press <kbd>Space</kbd> to ${S.phase === 'over' ? 'play again' : 'start'}.</div>`;
+    } else if (S.phase === 'choose' || S.phase === 'starting') {
+      body = S.ready[p]
+        ? `<div class="keys"><kbd>${k.mid}</kbd><span>Change your mind</span></div><div class="locked" style="height:80px">READY</div>`
+        : `<div class="keys">
+            <kbd>${k.high}</kbd><span>Previous fighter</span>
+            <kbd>${k.low}</kbd><span>Next fighter</span>
+            <kbd>${k.mid}</kbd><span>Ready</span>
+          </div>`;
+    } else if (S.phase !== 'select') {
+      body = `<div class="locked">…</div>`;
+    } else if (S.choice[p]) {
+      body = `<div class="locked">LOCKED IN</div>`;
+    } else if (atk) {
+      body = `<div class="keys">
+        <kbd>${k.high}</kbd><span>Attack high</span>
+        <kbd>${k.mid}</kbd><span>Attack mid</span>
+        <kbd>${k.low}</kbd><span>Attack low</span>
+      </div>`;
+    } else {
+      body = `<div class="keys">
+        <kbd>${k.block}</kbd><span>Block <span class="hint">stops high &amp; mid</span></span>
+        <kbd>${k.blockLow}</kbd><span>Block low <span class="hint">stops mid &amp; low</span></span>
+        <kbd>${k.high}</kbd><span>Counter high</span>
+        <kbd>${k.mid}</kbd><span>Counter mid</span>
+        <kbd>${k.low}</kbd><span>Counter low</span>
+      </div>`;
+    }
+    el.innerHTML = `<h2><span>${title}</span>${role}</h2>${body}`;
+  }
+  document.getElementById('logList').innerHTML = S.log.map(l =>
+    `<li>${l.turn}. <b class="p${l.a + 1}">P${l.a + 1}</b> ${l.atk} vs <b class="p${l.d + 1}">P${l.d + 1}</b> ${defName(l.def)} → ${l.res}</li>`
+  ).join('') || '<li>No turns yet.</li>';
+}
+
+// ---------------------------------------------------------------- drawing
+const GOLDC = C('#d8a428'), GOLDL = C('#f8e080'), CREAM = C('#f4ecdc'), DUST = C('#b4aca4');
+S.motion = [{ off: 0, lift: 0, streak: 0 }, { off: 0, lift: 0, streak: 0 }];
+const headY = i => GY - 180 * zy(i) * K;      // roughly the top of a fighter's head
+
+function drawBars() {
+  const bw = 150, bh = 7, y = 9;
+  for (let i = 0; i < 2; i++) {
+    S.shownHp[i] = lerp(S.shownHp[i], S.hp[i], 0.15);
+    const x = i === 0 ? 14 : VW - 14 - bw, fw = Math.round(bw * Math.max(0, S.shownHp[i]) / MAX_HP);
+    px.rect(x - 1, y - 1, bw + 2, bh + 2, INK); px.rect(x, y, bw, bh, C('#3c2c34'));
+    const fx = i === 0 ? x + bw - fw : x;                       // bars drain toward the outer edges
+    px.rect(fx, y, fw, bh, GOLDC); if (fw > 0) px.rect(fx, y, fw, 1, GOLDL);
+    px.label(`P${i + 1} ${pname(i)}`, i === 0 ? x : x + bw, y + bh + 3, PCOL[i], 1, i);
+    px.label(String(S.hp[i]), i === 0 ? x + bw : x, y + bh + 3, CREAM, 1, 1 - i);
+  }
+  px.label('TURN ' + S.turn, VW / 2, y + 1, CREAM, 1, 0.5);
+}
+
+function drawBurst(now) {
+  const b = S.burst; if (!b) return;
+  const age = (now - b.t0) / (b.big ? 420 : 220);
+  if (age >= 1) { S.burst = null; return; }
+  if (b.big) for (const [r, c] of [[8 + age * 70, age < 0.5 ? WHITE : GOLDL], [5 + age * 52, C('#f05a3c')]]) {
+    for (let n = 0; n < 96; n++) { const ang = n / 96 * Math.PI * 2; px.rect(b.x + Math.cos(ang) * r, b.y + Math.sin(ang) * r * 0.8, age < 0.6 ? 2 : 1, 1, c); }
+  }
+  const r1 = b.big ? 5 + age * 26 : 3 + age * 11, r0 = r1 * 0.45;
+  for (let a = 0; a < 8; a++) {
+    const ang = a * Math.PI / 4, len = a % 2 ? r1 * 0.7 : r1;
+    px.line([b.x + Math.cos(ang) * r0, b.y + Math.sin(ang) * r0], [b.x + Math.cos(ang) * len, b.y + Math.sin(ang) * len], 0.5, b.color);
+  }
+  if (age < 0.5) px.stamp(b.x, b.y, b.big ? 4 : 2, WHITE);
+}
+
+function drawBanner(now) {
+  const b = S.banner; if (!b) return;
+  const age = (now - b.t0) / 1000;
+  if (age > 1.9) { S.banner = null; return; }
+  if (age > 1.6 && Math.floor(age * 12) % 2) return;              // flicker out
+  if (b.big) {
+    const sc = age < 0.06 ? 8 : age < 0.12 ? 7 : 6, y = 34 - (sc - 6) * 3;
+    px.label(b.text, VW / 2 + 3, y + 3, C('#c42c2c'), sc, 0.5, null);
+    px.label(b.text, VW / 2, y, Math.floor(age * 10) % 2 && age < 0.6 ? WHITE : b.color, sc, 0.5);
+  } else {
+    const sc = age < 0.12 ? 5 : 4;
+    px.label(b.text, VW / 2, 50 - (sc - 4) * 2, b.color, sc, 0.5);
+  }
+  const w = px.textW(b.sub) + 8;
+  px.rect(Math.round(VW / 2 - w / 2), 75, w, 9, INK);
+  px.label(b.sub, VW / 2, 77, CREAM, 1, 0.5, null);
+  if (b.dmg && age < 1.4) {
+    const x = HOME[b.dmg.who] * K, y = headY(b.dmg.who) - 12 - Math.min(age, 0.7) * 16;
+    px.label('-' + b.dmg.amount, x, y, WHITE, 2, 0.5);
+  }
+}
+
+function dim(level) { px.dith(0, 0, VW, VH, INK, level); }
+
+// scale everything drawn so far by z around (ox, oy), nearest-neighbour, so it stays pixel art
+const zbuf = new Uint32Array(VW * VH);
+function zoomWorld(z, ox, oy) {
+  zbuf.set(px.b);
+  for (let y = 0; y < VH; y++) {
+    const row = Math.min(VH - 1, Math.max(0, Math.round(oy + (y - oy) / z))) * VW;
+    for (let x = 0; x < VW; x++) px.b[y * VW + x] = zbuf[row + Math.min(VW - 1, Math.max(0, Math.round(ox + (x - ox) / z)))];
+  }
+}
+
+function frame(now) {
+  const tq = Math.floor(now / 1000 * FPS) / FPS * 1000;         // animation runs on a 12 fps clock
+  let cur = S.rest, t = 0;
+  const an = S.anim;
+  if (an) {
+    t = window.FREEZE_T ?? Math.min(an.end, progress(an, tq - an.start));   // FREEZE_T: hold one moment of a turn, for inspecting poses
+    cur = [sample(an.kfs[0], t), sample(an.kfs[1], t)];
+    if (!an.impacted && t >= IMPACT) { an.impacted = true; impact(an, now); }
+    if (t >= an.end) { endTurn(an); cur = S.rest; }
+  }
+
+  drawStage(px, GY, tq / 1000);
+  if (S.phase === 'title') dim(6);
+  const drama = an && an.clash ? dramaAt(t) : 0;
+  if (drama > 0) {
+    const [cx, cy] = an.clash, rot = tq / 1000 * 0.5;
+    px.dith(0, 0, VW, VH, C('#1c0610'), Math.round(drama * 12));
+    if (drama > 0.4) for (let n = 0; n < 32; n++) {
+      const ang = n / 32 * Math.PI * 2 + rot + (n % 3) * 0.03, r0 = 34 + (n * 13) % 22;
+      px.line([cx + Math.cos(ang) * r0, cy + Math.sin(ang) * r0], [cx + Math.cos(ang) * 420, cy + Math.sin(ang) * 420], 0, n % 2 ? C('#7c1c24') : C('#c8902c'));
+    }
+  }
+
+  // fighters, with a two-frame idle bob
+  const draw = [0, 1].map(i => {
+    const c = cur[i];
+    if (c.pose !== POSES.idle || Math.floor(tq / 400 + i * 0.5) % 2 === 0) return c;
+    const p = mixPose(c.pose, c.pose, 0);
+    for (const k of ['neck', 'head', 'elbowF', 'handF', 'elbowB', 'handB']) p[k][1] += 4;
+    return { pose: p, off: c.off, lift: c.lift };
+  });
+  if (S.phase !== 'title') {
+    // once per animation tick: kick up dust under fast feet and on landings, and note who is moving fast
+    if (tq !== S.lastTick) {
+      S.lastTick = tq;
+      for (let i = 0; i < 2; i++) {
+        const m = S.motion[i], c = draw[i], lift = c.lift || 0, dv = c.off - m.off, x = (HOME[i] + DIR[i] * c.off) * K;
+        const puff = (n, spread) => { for (let j = 0; j < n; j++) S.sparks.push({ x: x + (Math.random() - 0.5) * spread, y: GY - 2, vx: (Math.random() - 0.5) * 0.8 - Math.sign(dv) * DIR[i] * 0.4, vy: -0.25 - Math.random() * 0.3, life: 0.9, color: DUST, dust: true }); };
+        if (Math.abs(dv) > 7 && lift < 2) puff(2, 10);
+        if (m.lift > 5 && lift < 1) puff(6, 26);
+        m.streak = Math.abs(dv) > 16 ? Math.sign(dv) * DIR[i] : 0;
+        m.off = c.off; m.lift = lift;
+      }
+    }
+    if (drama > 0) for (const i of [an.d, an.a]) {
+      const [t0, t1, col] = i === an.d ? [0.28, 0.52, GOLDL] : [IMPACT + 0.01, 0.6, C('#f05a3c')];
+      if (t < t0 || t > t1) continue;
+      for (const k of [3, 2, 1]) {
+        const g = sample(an.kfs[i], Math.max(t0, t - k * 0.016));
+        drawGhost(px, mask, who(i), (HOME[i] + DIR[i] * g.off) * K, GY, DIR[i], g.pose, K, (g.lift || 0) * K * zy(i), col, 12 - k * 3);
+      }
+    }
+    const first = an && an.target === 1 ? 1 : 0;                // whoever is hurt goes underneath
+    for (const i of [first, 1 - first]) {
+      const c = draw[i], x = (HOME[i] + DIR[i] * c.off) * K, lift = (c.lift || 0) * K * zy(i);
+      const dir = S.motion[i].streak;
+      if (dir) for (let n = 0; n < 5; n++) {                    // speed lines trailing a dash
+        const y = GY - lift - (20 + ((n * 37 + Math.floor(tq / 66) * 13) % 60)) * zy(i) * K * 2.2, len = 8 + (n * 5) % 9;
+        px.rect(x - dir * (16 + (n * 7) % 12) - (dir > 0 ? len : 0), y, len, 1, n % 2 ? WHITE : CREAM);
+      }
+      drawRig(px, mask, who(i), x, GY, DIR[i], c.pose, K, C('#2c2a30'), lift);
+    }
+  }
+
+  for (const s of S.sparks) {
+    s.x += s.vx; s.y += s.vy; s.life -= s.dust ? 0.03 : 0.04;
+    if (!s.dust) s.vy += 0.12;
+    const sz = s.dust ? (s.life > 0.6 ? 3 : s.life > 0.3 ? 2 : 1) : (s.life > 0.5 ? 2 : 1);
+    px.rect(s.x, s.y, sz, sz, s.color);
+  }
+  S.sparks = S.sparks.filter(s => s.life > 0);
+  drawBurst(now);
+
+  const punch = S.punch ? Math.max(0, 1 - (now - S.punch) / 260) : 0;
+  const zoom = 1 + 0.16 * drama + 0.07 * punch;
+  if (an && an.clash && zoom > 1.005) zoomWorld(zoom, lerp(VW / 2, an.clash[0], 0.75), lerp(VH / 2, an.clash[1], 0.6));
+  if (S.flash && now - S.flash < (S.flashBig ? 150 : 60)) {              // hit flash: white, then gold on a counter
+    const age = now - S.flash;
+    px.dith(0, 0, VW, VH, age < 70 ? WHITE : GOLDL, S.flashBig ? (age < 70 ? 11 : 5) : 4);
+  }
+
+  if (S.phase === 'title') {
+    px.label('KUNG FU', VW / 2, 56, GOLDL, 8, 0.5);
+    px.label('TWO PLAYERS - ONE KEYBOARD', VW / 2, 104, CREAM, 1, 0.5);
+    if (Math.floor(now / 500) % 2) px.label('PRESS SPACE', VW / 2, 126, CREAM, 2, 0.5);
+  } else if (S.phase === 'choose' || S.phase === 'starting') {
+    px.label('CHOOSE YOUR FIGHTER', VW / 2, 16, GOLDL, 3, 0.5);
+    for (let i = 0; i < 2; i++) {
+      const x = HOME[i] * K, y = GY + 12;
+      px.label(`P${i + 1}`, x, headY(i) - 26, PCOL[i], 2, 0.5);
+      px.label(S.ready[i] ? pname(i) : `< ${pname(i)} >`, x, y, CREAM, 2, 0.5);
+      if (S.ready[i]) px.label('READY!', x, y + 14, GOLDL, 1, 0.5);
+    }
+    if (S.phase === 'starting') px.label('FIGHT!', VW / 2, 60, WHITE, 5, 0.5);
+  } else {
+    drawBars();
+    if ((S.phase === 'select' || S.phase === 'locked') && !S.banner) {   // wait for the last result to clear
+      for (let i = 0; i < 2; i++) {
+        const x = HOME[i] * K, y = headY(i) - 20;
+        px.label(`P${i + 1} ${i === S.attacker ? 'ATTACK' : 'DEFEND'}`, x, y, PCOL[i], 1, 0.5);
+        px.label(S.choice[i] ? 'LOCKED IN' : '...', x, y + 8, S.choice[i] ? GOLDL : CREAM, 1, 0.5);
+      }
+    }
+    if (S.phase === 'over') {
+      dim(5);
+      px.label(pname(S.winner) + ' WINS', VW / 2, 60, PCOL[S.winner], 4, 0.5);
+      px.label(`PLAYER ${S.winner + 1}`, VW / 2, 46, CREAM, 1, 0.5);
+      if (Math.floor(now / 500) % 2) px.label('PRESS SPACE', VW / 2, 94, CREAM, 2, 0.5);
+    } else drawBanner(now);
+  }
+
+  px.flush();
+  if (S.shake > 0.5) {
+    canvas.style.transform = `translate(${Math.round((Math.random() - 0.5) * S.shake) * scale}px, ${Math.round((Math.random() - 0.5) * S.shake) * scale}px)`;
+    S.shake *= 0.8;
+  } else if (canvas.style.transform) canvas.style.transform = '';
+  requestAnimationFrame(frame);
+}
+
+// keep the canvas at a whole-number multiple of its native size so pixels stay square
+let scale = 1;
+function fit() {
+  const avail = document.getElementById('wrap').clientWidth;
+  scale = Math.max(1, Math.min(3, Math.floor(avail / VW * 2) / 2));   // half steps are still whole pixels on 2x screens
+  document.getElementById('game').style.width = VW * scale + 'px';
+}
+window.addEventListener('resize', fit);
+fit();
+renderHud();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
