@@ -47,6 +47,8 @@
   #log ol { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
   #log li:first-child { color: var(--text); }
   #log b.p1 { color: var(--p1); } #log b.p2 { color: var(--p2); }
+  #sound { margin-top: 8px; font-size: 11.5px; color: var(--muted); background: none; border: 0; font-family: inherit; cursor: pointer; }
+  #sound:hover { color: var(--text); }
   @media (max-width: 720px) { #hud { grid-template-columns: 1fr 1fr; } #log { grid-column: 1 / -1; order: 3; min-height: 0; } }
 </style>
 </head>
@@ -59,10 +61,12 @@
       <div class="panel" id="log"><h2>Last turns</h2><ol id="logList"></ol></div>
       <div class="panel p2" id="panel1"></div>
     </div>
+    <button id="sound"></button>
   </div>
 </div>
 
 <script src="sprites.js"></script>
+<script src="audio.js"></script>
 <script>
 'use strict';
 
@@ -143,17 +147,30 @@ const zy = i => who(i).z * who(i).sy;     // vertical scale
 function toChoose() {
   S.phase = 'choose'; S.ready = [false, false]; S.anim = null; S.banner = null; S.winner = -1; S.log = [];
   S.hp = [MAX_HP, MAX_HP]; S.rest = [{ pose: POSES.idle, off: 0 }, { pose: POSES.idle, off: 0 }];
+  Sound.music('title');
   renderHud();
 }
 function startMatch() {
   S.hp = [MAX_HP, MAX_HP]; S.shownHp = [MAX_HP, MAX_HP]; S.attacker = 0; S.turn = 1; S.choice = [null, null]; S.armed = [false, false];
   S.phase = 'select';
+  Sound.music('fight');
   renderHud();
 }
+
+// ---------------------------------------------------------------- sound switch (M, or click)
+const soundBtn = document.getElementById('sound');
+function renderSound() { soundBtn.textContent = Sound.muted ? 'Sound: off - press M' : 'Sound: on - press M to mute'; }
+function toggleSound() { Sound.unlock(); Sound.toggleMute(); renderSound(); soundBtn.blur(); }
+soundBtn.addEventListener('click', toggleSound);
+window.addEventListener('pointerdown', () => { Sound.unlock(); if (!Sound.theme && S.phase === 'title') Sound.music('title'); });
+renderSound();
 
 // ---------------------------------------------------------------- input
 window.addEventListener('keydown', e => {
   if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+  Sound.unlock();                                    // audio may only start after a key or click
+  if (!Sound.theme && S.phase === 'title') Sound.music('title');
+  if (e.code === 'KeyM') { toggleSound(); return; }
   if (S.phase === 'title' || S.phase === 'over') {
     if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); toChoose(); }
     return;
@@ -163,10 +180,10 @@ window.addEventListener('keydown', e => {
       const move = KEYS[p][e.code || KEY_FALLBACK[e.key]];
       if (!move) continue;
       e.preventDefault();
-      if (move === 'mid') S.ready[p] = !S.ready[p];
-      else if (!S.ready[p] && (move === 'high' || move === 'low')) S.pick[p] = (S.pick[p] + (move === 'low' ? 1 : CAST.length - 1)) % CAST.length;
+      if (move === 'mid') { S.ready[p] = !S.ready[p]; Sound.play(S.ready[p] ? 'ready' : 'tick'); }
+      else if (!S.ready[p] && (move === 'high' || move === 'low')) { S.pick[p] = (S.pick[p] + (move === 'low' ? 1 : CAST.length - 1)) % CAST.length; Sound.play('tick'); }
     }
-    if (S.ready[0] && S.ready[1]) { S.phase = 'starting'; setTimeout(startMatch, 600); }
+    if (S.ready[0] && S.ready[1]) { S.phase = 'starting'; Sound.music(null); Sound.play('start'); setTimeout(startMatch, 600); }
     renderHud();
     return;
   }
@@ -176,10 +193,10 @@ window.addEventListener('keydown', e => {
     const key = KEYS[p][code];
     if (!key || S.choice[p]) continue;
     e.preventDefault();
-    if (p === S.attacker) { if (key !== 'mod') S.choice[p] = key; continue; }
+    if (p === S.attacker) { if (key !== 'mod') { S.choice[p] = key; Sound.play('lock'); } continue; }
     // defender: the modifier switches between block and counter (tap it, or hold it while pressing a level)
-    if (key === 'mod') S.armed[p] = !S.armed[p];
-    else S.choice[p] = (S.armed[p] ? 'counter-' : 'block-') + key;
+    if (key === 'mod') { S.armed[p] = !S.armed[p]; Sound.play('arm', { on: S.armed[p] }); }
+    else { S.choice[p] = (S.armed[p] ? 'counter-' : 'block-') + key; Sound.play('lock'); }
   }
   if (S.choice[0] && S.choice[1]) { S.phase = 'locked'; setTimeout(beginResolve, 450); }
   renderHud();
@@ -269,8 +286,17 @@ function beginResolve() {
       : atk === 'low' ? [...brace, ...down(-14, 0.40), [1.07, P.sitUp, -70], [1.16, P.kneel, -46], [END_DOWN, P.idle, 0]]
       : [...brace, [0.40, h, -26], [0.6, h, -44], [0.82, P.idle, -22], [1, P.idle, 0]];
   }
+  // sound cues, in turn time: footfalls of the dash, the swing, bodies hitting the floor, the get-up
+  const cues = [[0.15, 'step'], [0.22, 'step'], [0.29, 'whoosh']];
+  if (outcome === 'countered') cues.push([0.25, 'swell'], [0.58, 'fall'], ...(ko ? [] : [[1.22, 'step']]));
+  else {
+    cues.push([0.86, 'step']);
+    if (ko) cues.push([0.70, 'fall']);
+    else if (knockdown) cues.push([0.62, 'fall'], [1.24, 'step']);
+  }
+  cues.sort((x, y) => x[0] - y[0]);
   const clash = outcome === 'countered' ? [(HOME[a] + DIR[a] * (STEP + 8)) * K, GY + LEVEL_Y[lvl] * zy(a) * K] : null;
-  S.anim = { start: performance.now(), end: knockdown ? END_DOWN : 1, timing: clash ? COUNTER_TIME : [[Infinity, 1]], clash, kfs, outcome, target, dmg, ko, atk, def, a, d, STEP, impacted: false };
+  S.anim = { start: performance.now(), end: knockdown ? END_DOWN : 1, timing: clash ? COUNTER_TIME : [[Infinity, 1]], clash, kfs, outcome, target, dmg, ko, atk, def, a, d, STEP, impacted: false, cues, cue: 0 };
   S.phase = 'resolve';
   renderHud();
 }
@@ -287,6 +313,8 @@ function impact(an, now) {
     text = outcome === 'hit' ? 'HIT!' : outcome === 'partial' ? 'PARTIAL BLOCK' : 'BLOCKED';
   }
   const big = outcome === 'countered';
+  Sound.play({ countered: 'counter', blocked: 'block' }[outcome] || outcome, { level: atk });
+  if (an.ko) Sound.music(null);
   if (target >= 0) { S.hp[target] = Math.max(0, S.hp[target] - dmg); S.shake = big ? 11 : outcome === 'partial' ? 3 : 6; S.flash = outcome === 'partial' ? 0 : now; S.flashBig = big; }
   if (big) S.punch = now;
   S.burst = { x, y, t0: now, color, big };
@@ -311,7 +339,7 @@ function endTurn(an) {
   for (let i = 0; i < 2; i++) { const l = an.kfs[i][an.kfs[i].length - 1]; S.rest[i] = { pose: l[1], off: l[2] }; }
   S.anim = null;
   S.choice = [null, null]; S.armed = [false, false];
-  if (an.ko) { S.winner = 1 - an.target; S.phase = 'over'; }
+  if (an.ko) { S.winner = 1 - an.target; S.phase = 'over'; Sound.play('win'); }
   else { S.attacker = 1 - S.attacker; S.turn++; S.phase = 'select'; }
   renderHud();
 }
@@ -441,6 +469,10 @@ function frame(now) {
   if (an) {
     t = window.FREEZE_T ?? Math.min(an.end, progress(an, tq - an.start));   // FREEZE_T: hold one moment of a turn, for inspecting poses
     cur = [sample(an.kfs[0], t), sample(an.kfs[1], t)];
+    while (an.cue < an.cues.length && t >= an.cues[an.cue][0]) {
+      const name = an.cues[an.cue++][1];
+      Sound.play(an.ko && name === 'fall' ? 'ko' : name, { level: an.atk });
+    }
     if (!an.impacted && t >= IMPACT) { an.impacted = true; impact(an, now); }
     if (t >= an.end) { endTurn(an); cur = S.rest; }
   }
@@ -448,6 +480,7 @@ function frame(now) {
   drawStage(px, GY, tq / 1000);
   if (S.phase === 'title') dim(6);
   const drama = an && an.clash ? dramaAt(t) : 0;
+  Sound.drama(drama > 0.3);
   if (drama > 0) {
     const [cx, cy] = an.clash, rot = tq / 1000 * 0.5;
     px.dith(0, 0, VW, VH, C('#1c0610'), Math.round(drama * 12));
