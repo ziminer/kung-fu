@@ -34,6 +34,8 @@
   .role.def { color: #a8e0c0; border-color: #2c5a44; }
   .keys { display: grid; grid-template-columns: auto 1fr; gap: 5px 10px; align-items: center; font-size: 12.5px; }
   .keys .hint { color: var(--muted); font-size: 11px; }
+  .keys .mode { color: #ffd28a; letter-spacing: 0.08em; }
+  kbd.on { background: #6b5326; border-color: #ffd28a; color: #ffd28a; }
   kbd {
     display: inline-block; min-width: 24px; text-align: center; padding: 1px 6px; font: inherit; font-weight: 700;
     background: #2e2721; border: 1px solid #4a4037; border-bottom-width: 3px;
@@ -71,29 +73,42 @@ const DMG_COUNTER = 20;  // a correct counter, dealt to the attacker
 const TURN_MS = 1700, IMPACT = 0.34, FPS = 15;
 const END_DOWN = 1.3;    // a turn with a knockdown runs this much longer, for the get-up
 
-// Physical key positions (layout independent). Each player has a column of
-// high / mid / low keys plus two block keys beside it.
+// Physical key positions (layout independent). Each player has a column of high / mid / low keys,
+// used to attack, block, or (with the counter modifier) counter, plus the modifier beside it.
 const KEYS = [
-  { KeyQ: 'high', KeyA: 'mid', KeyZ: 'low', KeyW: 'block', KeyS: 'blockLow' },
-  { KeyU: 'high', KeyJ: 'mid', KeyM: 'low', KeyI: 'block', KeyK: 'blockLow' },
+  { KeyW: 'high', KeyS: 'mid', KeyX: 'low', KeyQ: 'mod' },
+  { KeyP: 'high', KeyL: 'mid', Comma: 'low', BracketLeft: 'mod' },
 ];
 const KEY_LABEL = [
-  { high: 'Q', mid: 'A', low: 'Z', block: 'W', blockLow: 'S' },
-  { high: 'U', mid: 'J', low: 'M', block: 'I', blockLow: 'K' },
+  { high: 'W', mid: 'S', low: 'X', mod: 'Q' },
+  { high: 'P', mid: 'L', low: ',', mod: '[' },
 ];
+// for keyboards and tools that report no physical key code for punctuation
+const KEY_FALLBACK = { ',': 'Comma', '<': 'Comma', '[': 'BracketLeft', '{': 'BracketLeft' };
 const PCOL = [C('#f05a3c'), C('#4ca8f0')];
 
 // ---------------------------------------------------------------- rules
 // atk: 'high' | 'mid' | 'low'
-// def: 'block' | 'blockLow' | 'high' | 'mid' | 'low'  (the last three are counters)
-// returns 'hit' (defender hurt), 'blocked', or 'countered' (attacker hurt)
+// def: 'block-high' | 'block-mid' | 'block-low' | 'counter-high' | 'counter-mid' | 'counter-low'
+// A block at the attack's level stops it. A block at the wrong level lets some damage through:
+const BLOCK_TAKE = {
+  high: { mid: 0.25, low: 1 },
+  mid: { high: 0.5, low: 0.5 },
+  low: { mid: 0.25, high: 1 },
+};
+// A counter at the attack's level hurts the attacker; at the wrong level the defender takes the full hit.
+// Returns { outcome, mult }: outcome 'hit' | 'partial' (defender hurt by mult of a hit), 'blocked', or 'countered'.
 function resolve(atk, def) {
-  if (def === 'block') return atk === 'low' ? 'hit' : 'blocked';
-  if (def === 'blockLow') return atk === 'high' ? 'hit' : 'blocked';
-  return def === atk ? 'countered' : 'hit';
+  const level = levelOf(def);
+  if (!isBlock(def)) return level === atk ? { outcome: 'countered', mult: 0 } : { outcome: 'hit', mult: 1 };
+  if (level === atk) return { outcome: 'blocked', mult: 0 };
+  const mult = BLOCK_TAKE[level][atk];
+  return { outcome: mult >= 1 ? 'hit' : 'partial', mult };
 }
-const isBlock = m => m === 'block' || m === 'blockLow';
-const defName = m => m === 'block' ? 'block' : m === 'blockLow' ? 'block low' : 'counter ' + m;
+const isBlock = m => m.startsWith('block');
+const levelOf = m => m.slice(m.indexOf('-') + 1);
+const defName = m => m.replace('-', ' ');
+const BLOCK_POSE = { high: 'block', mid: 'blockMid', low: 'blockLow' };
 
 // ---------------------------------------------------------------- stage and state
 const VW = 384, VH = 216, GY = 176, K = VW / 960;     // K: pixels per pose unit
@@ -110,6 +125,7 @@ const S = {
   attacker: 0,
   turn: 1,
   choice: [null, null],
+  armed: [false, false],    // defender's counter modifier is on
   anim: null,
   rest: [{ pose: POSES.idle, off: 0 }, { pose: POSES.idle, off: 0 }],
   banner: null,
@@ -130,7 +146,7 @@ function toChoose() {
   renderHud();
 }
 function startMatch() {
-  S.hp = [MAX_HP, MAX_HP]; S.shownHp = [MAX_HP, MAX_HP]; S.attacker = 0; S.turn = 1; S.choice = [null, null];
+  S.hp = [MAX_HP, MAX_HP]; S.shownHp = [MAX_HP, MAX_HP]; S.attacker = 0; S.turn = 1; S.choice = [null, null]; S.armed = [false, false];
   S.phase = 'select';
   renderHud();
 }
@@ -144,7 +160,7 @@ window.addEventListener('keydown', e => {
   }
   if (S.phase === 'choose') {
     for (let p = 0; p < 2; p++) {
-      const move = KEYS[p][e.code];
+      const move = KEYS[p][e.code || KEY_FALLBACK[e.key]];
       if (!move) continue;
       e.preventDefault();
       if (move === 'mid') S.ready[p] = !S.ready[p];
@@ -155,12 +171,15 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (S.phase !== 'select') return;
+  const code = e.code || KEY_FALLBACK[e.key];
   for (let p = 0; p < 2; p++) {
-    const move = KEYS[p][e.code];
-    if (!move || S.choice[p]) continue;
-    if (p === S.attacker && isBlock(move)) continue;   // attackers can't block
-    S.choice[p] = move;
+    const key = KEYS[p][code];
+    if (!key || S.choice[p]) continue;
     e.preventDefault();
+    if (p === S.attacker) { if (key !== 'mod') S.choice[p] = key; continue; }
+    // defender: the modifier switches between block and counter (tap it, or hold it while pressing a level)
+    if (key === 'mod') S.armed[p] = !S.armed[p];
+    else S.choice[p] = (S.armed[p] ? 'counter-' : 'block-') + key;
   }
   if (S.choice[0] && S.choice[1]) { S.phase = 'locked'; setTimeout(beginResolve, 450); }
   renderHud();
@@ -209,14 +228,14 @@ function aimed(level, self, target) {
 function beginResolve() {
   const a = S.attacker, d = 1 - a;
   const atk = S.choice[a], def = S.choice[d];
-  const outcome = resolve(atk, def);
-  const target = outcome === 'hit' ? d : outcome === 'countered' ? a : -1;
-  const dmg = outcome === 'hit' ? DMG_HIT : outcome === 'countered' ? DMG_COUNTER : 0;
+  const { outcome, mult } = resolve(atk, def), lvl = levelOf(def);
+  const target = outcome === 'hit' || outcome === 'partial' ? d : outcome === 'countered' ? a : -1;
+  const dmg = outcome === 'countered' ? DMG_COUNTER : Math.round(DMG_HIT * mult);
   const ko = target >= 0 && S.hp[target] - dmg <= 0;
 
   // lunge distance and counter step depend on each fighter's reach
   const STEP = 274 - 102 * zx(a), CO = 20 + 102 * (zx(a) - zx(d));
-  const P = POSES, A = aimed(atk, a, d), D = isBlock(def) ? P[def] : aimed(def, d, a);
+  const P = POSES, A = aimed(atk, a, d), D = isBlock(def) ? P[BLOCK_POSE[lvl]] : aimed(lvl, d, a);
   const wind = atk === 'high' ? P.windHigh : atk === 'mid' ? P.windMid : P.windLow;
   const hurtOf = l => l === 'high' ? P.hurt : l === 'mid' ? P.hurtMid : P.hurtLow;
   // every attack: lean back, dash in over two strides, wind up, then the strike lands at IMPACT
@@ -225,15 +244,15 @@ function beginResolve() {
   // resets, then get up. from: where they are standing; t0: when the sweep connects.
   const down = (from, t0) => [[t0, P.hurtLow, from], [t0 + 0.1, P.koAir, from - 26, 14], [t0 + 0.22, P.ko, from - 52, 0],
     [t0 + 0.28, P.ko, from - 54, 4], [t0 + 0.34, P.ko, from - 56, 0], [1, P.ko, from - 56, 0]];
-  const knockdown = !ko && (outcome === 'countered' || (target >= 0 && atk === 'low'));
+  const knockdown = !ko && (outcome === 'countered' || (outcome === 'hit' && atk === 'low'));
   const kfs = [null, null];
   if (outcome === 'countered') {
     // the attacker is launched high and far, crashes down, bounces, and (unless knocked out) gets up
-    const h = hurtOf(def), from = STEP - 6, land = from - 118;
-    const launch = def === 'low' && !ko ? down(STEP - 14, IMPACT + 0.02)
+    const h = hurtOf(lvl), from = STEP - 6, land = from - 118;
+    const launch = lvl === 'low' && !ko ? down(STEP - 14, IMPACT + 0.02)
       : [[IMPACT + 0.02, h, from], [0.40, P.koAir, from - 34, 34], [0.50, P.koAir, from - 84, 24], [0.58, P.ko, land + 6, 0],
          [0.63, P.ko, land + 2, 8], [0.68, P.ko, land, 0], [1, P.ko, land, 0]];
-    const rise = def === 'low' ? STEP - 70 : land;
+    const rise = lvl === 'low' ? STEP - 70 : land;
     kfs[a] = [...approach, ...launch, ...(ko ? [] : [[1.07, P.sitUp, rise], [1.15, P.kneel, rise - 14], [1.22, P.idle, STEP * 0.4, 10], [END_DOWN, P.idle, 0]])];
     // the defender reads it: drops under the attack in slow motion, then drives through with a full follow-through
     kfs[d] = [[0, P.idle, 0], [0.24, P.idle, 0], [0.29, mixPose(P.idle, P.blockLow, 0.7), -10], [IMPACT, D, CO + 18], [0.46, D, CO + 24],
@@ -246,10 +265,11 @@ function beginResolve() {
     const h = hurtOf(atk);
     kfs[d] = outcome === 'blocked' ? [...brace, [0.40, guard, -18], [0.62, guard, -20], [0.84, P.idle, -8], [1, P.idle, 0]]
       : ko ? [...brace, [0.40, h, -20], [0.54, P.koAir, -80, 30], [0.70, P.ko, -130, 0], [0.76, P.ko, -134, 6], [0.83, P.ko, -136, 0]]
+      : outcome === 'partial' ? [...brace, [0.40, mixPose(guard, h, 0.45), -26], [0.6, guard, -30], [0.84, P.idle, -12], [1, P.idle, 0]]   // guard holds but buckles
       : atk === 'low' ? [...brace, ...down(-14, 0.40), [1.07, P.sitUp, -70], [1.16, P.kneel, -46], [END_DOWN, P.idle, 0]]
       : [...brace, [0.40, h, -26], [0.6, h, -44], [0.82, P.idle, -22], [1, P.idle, 0]];
   }
-  const clash = outcome === 'countered' ? [(HOME[a] + DIR[a] * (STEP + 8)) * K, GY + LEVEL_Y[def] * zy(a) * K] : null;
+  const clash = outcome === 'countered' ? [(HOME[a] + DIR[a] * (STEP + 8)) * K, GY + LEVEL_Y[lvl] * zy(a) * K] : null;
   S.anim = { start: performance.now(), end: knockdown ? END_DOWN : 1, timing: clash ? COUNTER_TIME : [[Infinity, 1]], clash, kfs, outcome, target, dmg, ko, atk, def, a, d, STEP, impacted: false };
   S.phase = 'resolve';
   renderHud();
@@ -259,18 +279,18 @@ function impact(an, now) {
   const { a, d, atk, def, outcome, target, dmg } = an;
   let x, y, color, text;
   if (outcome === 'countered') {
-    x = (HOME[a] + DIR[a] * (an.STEP + 8)) * K; y = GY + LEVEL_Y[def] * zy(a) * K;
+    x = (HOME[a] + DIR[a] * (an.STEP + 8)) * K; y = GY + LEVEL_Y[levelOf(def)] * zy(a) * K;
     color = C('#f8e080'); text = 'COUNTER!';
   } else {
     x = (HOME[d] + DIR[d] * 26 * zx(d)) * K; y = GY + LEVEL_Y[atk] * zy(d) * K;
-    color = outcome === 'hit' ? C('#ff8a5c') : C('#cfe0f0');
-    text = outcome === 'hit' ? 'HIT!' : 'BLOCKED';
+    color = outcome === 'hit' ? C('#ff8a5c') : outcome === 'partial' ? C('#f8b060') : C('#cfe0f0');
+    text = outcome === 'hit' ? 'HIT!' : outcome === 'partial' ? 'PARTIAL BLOCK' : 'BLOCKED';
   }
   const big = outcome === 'countered';
-  if (target >= 0) { S.hp[target] = Math.max(0, S.hp[target] - dmg); S.shake = big ? 11 : 6; S.flash = now; S.flashBig = big; }
+  if (target >= 0) { S.hp[target] = Math.max(0, S.hp[target] - dmg); S.shake = big ? 11 : outcome === 'partial' ? 3 : 6; S.flash = outcome === 'partial' ? 0 : now; S.flashBig = big; }
   if (big) S.punch = now;
   S.burst = { x, y, t0: now, color, big };
-  const n = outcome === 'blocked' ? 6 : big ? 30 : 14;
+  const n = outcome === 'blocked' ? 6 : outcome === 'partial' ? 9 : big ? 30 : 14;
   for (let i = 0; i < n; i++) {
     const ang = Math.random() * Math.PI * 2, sp = 0.6 + Math.random() * (outcome === 'blocked' ? 1.4 : big ? 4.2 : 2.6);
     S.sparks.push({ x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 0.6, life: 1, color: big && i % 3 === 0 ? WHITE : color });
@@ -280,7 +300,8 @@ function impact(an, now) {
     sub: `${pname(a)} ${atk} - ${pname(d)} ${defName(def)}`,
     dmg: target >= 0 ? { who: target, amount: dmg } : null,
   };
-  const res = outcome === 'hit' ? `hit, P${d + 1} −${dmg}` : outcome === 'countered' ? `countered, P${a + 1} −${dmg}` : 'blocked';
+  const res = outcome === 'hit' ? `hit, P${d + 1} −${dmg}` : outcome === 'partial' ? `partly blocked, P${d + 1} −${dmg}`
+    : outcome === 'countered' ? `countered, P${a + 1} −${dmg}` : 'blocked';
   S.log.unshift({ turn: S.turn, a, d, atk, def, res });
   S.log.length = Math.min(S.log.length, 5);
   renderHud();
@@ -289,7 +310,7 @@ function impact(an, now) {
 function endTurn(an) {
   for (let i = 0; i < 2; i++) { const l = an.kfs[i][an.kfs[i].length - 1]; S.rest[i] = { pose: l[1], off: l[2] }; }
   S.anim = null;
-  S.choice = [null, null];
+  S.choice = [null, null]; S.armed = [false, false];
   if (an.ko) { S.winner = 1 - an.target; S.phase = 'over'; }
   else { S.attacker = 1 - S.attacker; S.turn++; S.phase = 'select'; }
   renderHud();
@@ -323,13 +344,19 @@ function renderHud() {
         <kbd>${k.mid}</kbd><span>Attack mid</span>
         <kbd>${k.low}</kbd><span>Attack low</span>
       </div>`;
-    } else {
+    } else if (S.armed[p]) {
       body = `<div class="keys">
-        <kbd>${k.block}</kbd><span>Block <span class="hint">stops high &amp; mid</span></span>
-        <kbd>${k.blockLow}</kbd><span>Block low <span class="hint">stops mid &amp; low</span></span>
+        <kbd class="on">${k.mod}</kbd><span><b class="mode">COUNTER</b> <span class="hint">press again to block</span></span>
         <kbd>${k.high}</kbd><span>Counter high</span>
         <kbd>${k.mid}</kbd><span>Counter mid</span>
         <kbd>${k.low}</kbd><span>Counter low</span>
+      </div>`;
+    } else {
+      body = `<div class="keys">
+        <kbd>${k.mod}</kbd><span>Switch to counter</span>
+        <kbd>${k.high}</kbd><span>Block high <span class="hint">mid ¼, low full</span></span>
+        <kbd>${k.mid}</kbd><span>Block mid <span class="hint">high ½, low ½</span></span>
+        <kbd>${k.low}</kbd><span>Block low <span class="hint">mid ¼, high full</span></span>
       </div>`;
     }
     el.innerHTML = `<h2><span>${title}</span>${role}</h2>${body}`;

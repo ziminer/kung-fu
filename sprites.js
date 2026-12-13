@@ -100,6 +100,8 @@ const POSES = {
   hurtLow: { hip: [-12, -70], neck: [-8, -126], head: [0, -147], elbowF: [18, -106], handF: [36, -92], elbowB: [-26, -102], handB: [-40, -82], kneeF: [22, -32], footF: [46, -16], kneeB: [-22, -36], footB: [-34, 0] },
   koAir: { hip: [-20, -70], neck: [-60, -96], head: [-80, -102], elbowF: [-40, -112], handF: [-20, -128], elbowB: [-76, -80], handB: [-96, -64], kneeF: [10, -94], footF: [34, -112], kneeB: [0, -72], footB: [20, -84] },
   block: { hip: [-5, -90], neck: [-5, -150], head: [-6, -172], elbowF: [22, -128], handF: [26, -168], elbowB: [12, -122], handB: [20, -150], kneeF: [15, -48], footF: [20, 0], kneeB: [-20, -45], footB: [-28, 0] },
+  // mid guard: forearms up in front of the chest and stomach, knees softened
+  blockMid: { hip: [-6, -84], neck: [-6, -142], head: [-8, -164], elbowF: [22, -98], handF: [26, -126], elbowB: [12, -96], handB: [24, -112], kneeF: [16, -44], footF: [22, 0], kneeB: [-20, -42], footB: [-28, 0] },
   blockLow: { hip: [-8, -55], neck: [0, -105], head: [3, -127], elbowF: [25, -80], handF: [36, -48], elbowB: [14, -78], handB: [28, -22], kneeF: [25, -40], footF: [22, 0], kneeB: [-22, -35], footB: [-30, 0] },
   hurt: { hip: [-10, -88], neck: [-26, -140], head: [-38, -156], elbowF: [-5, -125], handF: [12, -104], elbowB: [-38, -120], handB: [-50, -98], kneeF: [14, -46], footF: [22, 0], kneeB: [-22, -44], footB: [-30, 0] },
   // flat on the back: the spine sits a torso-thickness above the floor, the near arm lies on the ground beside the
