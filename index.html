@@ -74,6 +74,9 @@
 const MAX_HP = 100;
 const DMG_HIT = 15;      // an attack that lands
 const DMG_COUNTER = 20;  // a correct counter, dealt to the attacker
+const DMG_WRONG_COUNTER = 22;   // a counter at the wrong level leaves the defender wide open
+// Tuned with tools/balance.py (bot-vs-bot simulation): a wrong counter must cost more than a hit,
+// or guessing a counter beats every block and blocking is pointless.
 const TURN_MS = 1700, IMPACT = 0.34, FPS = 15;
 const END_DOWN = 1.3;    // a turn with a knockdown runs this much longer, for the get-up
 
@@ -94,20 +97,20 @@ const PCOL = [C('#f05a3c'), C('#4ca8f0')];
 // ---------------------------------------------------------------- rules
 // atk: 'high' | 'mid' | 'low'
 // def: 'block-high' | 'block-mid' | 'block-low' | 'counter-high' | 'counter-mid' | 'counter-low'
-// A block at the attack's level stops it. A block at the wrong level lets some damage through:
+// A block at the attack's level stops it. A block at the wrong level lets part of a hit through:
 const BLOCK_TAKE = {
-  high: { mid: 0.25, low: 1 },
+  high: { mid: 0.5, low: 0.75 },
   mid: { high: 0.5, low: 0.5 },
-  low: { mid: 0.25, high: 1 },
+  low: { mid: 0.5, high: 0.75 },
 };
-// A counter at the attack's level hurts the attacker; at the wrong level the defender takes the full hit.
-// Returns { outcome, mult }: outcome 'hit' | 'partial' (defender hurt by mult of a hit), 'blocked', or 'countered'.
+// A counter at the attack's level hurts the attacker; at the wrong level the defender takes DMG_WRONG_COUNTER.
+// Returns { outcome, dmg }: outcome 'hit' | 'partial' (part of a hit got through a block), 'blocked', or 'countered';
+// dmg goes to the defender, or to the attacker when countered.
 function resolve(atk, def) {
   const level = levelOf(def);
-  if (!isBlock(def)) return level === atk ? { outcome: 'countered', mult: 0 } : { outcome: 'hit', mult: 1 };
-  if (level === atk) return { outcome: 'blocked', mult: 0 };
-  const mult = BLOCK_TAKE[level][atk];
-  return { outcome: mult >= 1 ? 'hit' : 'partial', mult };
+  if (!isBlock(def)) return level === atk ? { outcome: 'countered', dmg: DMG_COUNTER } : { outcome: 'hit', dmg: DMG_WRONG_COUNTER };
+  if (level === atk) return { outcome: 'blocked', dmg: 0 };
+  return { outcome: 'partial', dmg: Math.round(DMG_HIT * BLOCK_TAKE[level][atk]) };
 }
 const isBlock = m => m.startsWith('block');
 const levelOf = m => m.slice(m.indexOf('-') + 1);
@@ -245,9 +248,8 @@ function aimed(level, self, target) {
 function beginResolve() {
   const a = S.attacker, d = 1 - a;
   const atk = S.choice[a], def = S.choice[d];
-  const { outcome, mult } = resolve(atk, def), lvl = levelOf(def);
+  const { outcome, dmg } = resolve(atk, def), lvl = levelOf(def);
   const target = outcome === 'hit' || outcome === 'partial' ? d : outcome === 'countered' ? a : -1;
-  const dmg = outcome === 'countered' ? DMG_COUNTER : Math.round(DMG_HIT * mult);
   const ko = target >= 0 && S.hp[target] - dmg <= 0;
 
   // lunge distance and counter step depend on each fighter's reach
@@ -375,6 +377,7 @@ function renderHud() {
     } else if (S.armed[p]) {
       body = `<div class="keys">
         <kbd class="on">${k.mod}</kbd><span><b class="mode">COUNTER</b> <span class="hint">press again to block</span></span>
+        <span></span><span class="hint">right: they take ${DMG_COUNTER}, wrong: you take ${DMG_WRONG_COUNTER}</span>
         <kbd>${k.high}</kbd><span>Counter high</span>
         <kbd>${k.mid}</kbd><span>Counter mid</span>
         <kbd>${k.low}</kbd><span>Counter low</span>
@@ -382,9 +385,9 @@ function renderHud() {
     } else {
       body = `<div class="keys">
         <kbd>${k.mod}</kbd><span>Switch to counter</span>
-        <kbd>${k.high}</kbd><span>Block high <span class="hint">mid ¼, low full</span></span>
+        <kbd>${k.high}</kbd><span>Block high <span class="hint">mid ½, low ¾</span></span>
         <kbd>${k.mid}</kbd><span>Block mid <span class="hint">high ½, low ½</span></span>
-        <kbd>${k.low}</kbd><span>Block low <span class="hint">mid ¼, high full</span></span>
+        <kbd>${k.low}</kbd><span>Block low <span class="hint">mid ½, high ¾</span></span>
       </div>`;
     }
     el.innerHTML = `<h2><span>${title}</span>${role}</h2>${body}`;
