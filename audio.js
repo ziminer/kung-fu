@@ -170,6 +170,14 @@ const Sound = (() => {
       hiss({ t, d: 0.25, vol: 0.55, type: 'lowpass', f: 450 });
       tone({ f: 70, f2: 40, t: t + 0.17, d: 0.12, vol: 0.35 });     // the bounce
     },
+    // the round call: a whoosh as "ROUND" whips in, then a taiko slam and gong for the number
+    round: t => {
+      hiss({ t, a: 0.12, d: 0.12, vol: 0.5, f: 400, f2: 2400, q: 1.2 });
+      taiko(t + 0.4, 1, sfxBus); tone({ f: 55, f2: 30, t: t + 0.4, d: 0.6, vol: 0.7 });
+      gong(t + 0.42, 123, 0.38, 2.8);
+    },
+    fight: t => { taiko(t, 1, sfxBus); taiko(t + 0.11, 0.9, sfxBus); cymbal(t + 0.11, 0.35, 1.3, sfxBus); hiss({ t, d: 0.2, vol: 0.5, type: 'highpass', f: 1200, send: 0.4 }); },
+    roundWin: t => { for (let i = 0; i < 6; i++) pluck(deg(MAJ, 62, i + 2), t + i * 0.06, 0.45, sfxBus); },
     ko: t => { gong(t, 73, 0.7, 4.5); taiko(t, 1, sfxBus); },
     // rising guzheng sweep then a gong: the winner's flourish
     win: t => {

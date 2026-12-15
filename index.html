@@ -78,6 +78,8 @@ const DMG_WRONG_COUNTER = 22;   // a counter at the wrong level leaves the defen
 // Tuned with tools/balance.py (bot-vs-bot simulation): a wrong counter must cost more than a hit,
 // or guessing a counter beats every block and blocking is pointless.
 const TURN_MS = 1700, IMPACT = 0.34, FPS = 15;
+const ROUNDS_TO_WIN = 2;   // best of three
+const INTRO_MS = 2000, INTRO_FIGHT = 1.25;   // round call: how long, and when "FIGHT!" replaces it (seconds)
 const END_DOWN = 1.3;    // a turn with a knockdown runs this much longer, for the get-up
 
 // Physical key positions (layout independent). Each player has a column of high / mid / low keys,
@@ -140,6 +142,11 @@ const S = {
   sparks: [],
   shake: 0,
   winner: -1,
+  round: 1,
+  wins: [0, 0],
+  roundWinners: [],         // who took each finished round
+  intro: null,              // the round call animation: { t0, round, final }
+  roundEnd: null,           // between rounds: { t0, w }
   log: [],
 };
 const who = i => CAST[S.pick[i]];
@@ -154,9 +161,25 @@ function toChoose() {
   renderHud();
 }
 function startMatch() {
-  S.hp = [MAX_HP, MAX_HP]; S.shownHp = [MAX_HP, MAX_HP]; S.attacker = 0; S.turn = 1; S.choice = [null, null]; S.armed = [false, false];
-  S.phase = 'select';
-  Sound.music('fight');
+  S.round = 1; S.wins = [0, 0]; S.roundWinners = []; S.log = [];
+  startRound();
+}
+// Each round starts fresh. P1 attacks first in round 1; after that, whoever lost the last round does.
+function startRound() {
+  S.hp = [MAX_HP, MAX_HP]; S.shownHp = [MAX_HP, MAX_HP]; S.turn = 1; S.choice = [null, null]; S.armed = [false, false];
+  S.rest = [{ pose: POSES.idle, off: 0 }, { pose: POSES.idle, off: 0 }];
+  S.attacker = S.round === 1 ? 0 : 1 - S.roundWinners[S.roundWinners.length - 1];
+  S.anim = null; S.banner = null; S.roundEnd = null;
+  const intro = S.intro = { t0: performance.now(), round: S.round, final: S.wins[0] === ROUNDS_TO_WIN - 1 && S.wins[1] === ROUNDS_TO_WIN - 1, shook: false };
+  S.phase = 'intro';
+  Sound.play('round');
+  setTimeout(() => { if (S.intro === intro) Sound.play('fight'); }, INTRO_FIGHT * 1000);
+  setTimeout(() => {
+    if (S.intro !== intro) return;
+    S.intro = null; S.phase = 'select';
+    Sound.music('fight');
+    renderHud();
+  }, INTRO_MS);
   renderHud();
 }
 
@@ -186,7 +209,7 @@ window.addEventListener('keydown', e => {
       if (move === 'mid') { S.ready[p] = !S.ready[p]; Sound.play(S.ready[p] ? 'ready' : 'tick'); }
       else if (!S.ready[p] && (move === 'high' || move === 'low')) { S.pick[p] = (S.pick[p] + (move === 'low' ? 1 : CAST.length - 1)) % CAST.length; Sound.play('tick'); }
     }
-    if (S.ready[0] && S.ready[1]) { S.phase = 'starting'; Sound.music(null); Sound.play('start'); setTimeout(startMatch, 600); }
+    if (S.ready[0] && S.ready[1]) { S.phase = 'starting'; Sound.music(null); setTimeout(startMatch, 500); }
     renderHud();
     return;
   }
@@ -314,6 +337,7 @@ function impact(an, now) {
     color = outcome === 'hit' ? C('#ff8a5c') : outcome === 'partial' ? C('#f8b060') : C('#cfe0f0');
     text = outcome === 'hit' ? 'HIT!' : outcome === 'partial' ? 'PARTIAL BLOCK' : 'BLOCKED';
   }
+  if (an.ko) { text = 'K.O.'; color = C('#f86048'); }
   const big = outcome === 'countered';
   Sound.play({ countered: 'counter', blocked: 'block' }[outcome] || outcome, { level: atk });
   if (an.ko) Sound.music(null);
@@ -326,13 +350,13 @@ function impact(an, now) {
     S.sparks.push({ x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 0.6, life: 1, color: big && i % 3 === 0 ? WHITE : color });
   }
   S.banner = {
-    text, color, t0: now, big,
+    text, color, t0: now, big: big || an.ko,
     sub: `${pname(a)} ${atk} - ${pname(d)} ${defName(def)}`,
     dmg: target >= 0 ? { who: target, amount: dmg } : null,
   };
   const res = outcome === 'hit' ? `hit, P${d + 1} −${dmg}` : outcome === 'partial' ? `partly blocked, P${d + 1} −${dmg}`
     : outcome === 'countered' ? `countered, P${a + 1} −${dmg}` : 'blocked';
-  S.log.unshift({ turn: S.turn, a, d, atk, def, res });
+  S.log.unshift({ round: S.round, turn: S.turn, a, d, atk, def, res });
   S.log.length = Math.min(S.log.length, 5);
   renderHud();
 }
@@ -341,7 +365,16 @@ function endTurn(an) {
   for (let i = 0; i < 2; i++) { const l = an.kfs[i][an.kfs[i].length - 1]; S.rest[i] = { pose: l[1], off: l[2] }; }
   S.anim = null;
   S.choice = [null, null]; S.armed = [false, false];
-  if (an.ko) { S.winner = 1 - an.target; S.phase = 'over'; Sound.play('win'); }
+  if (an.ko) {
+    const w = 1 - an.target;
+    S.wins[w]++; S.roundWinners.push(w);
+    if (S.wins[w] >= ROUNDS_TO_WIN) { S.winner = w; S.phase = 'over'; Sound.play('win'); }
+    else {
+      S.phase = 'roundOver'; S.roundEnd = { t0: performance.now(), w };
+      Sound.play('roundWin');
+      setTimeout(() => { S.round++; startRound(); }, 2600);
+    }
+  }
   else { S.attacker = 1 - S.attacker; S.turn++; S.phase = 'select'; }
   renderHud();
 }
@@ -350,7 +383,7 @@ function endTurn(an) {
 function renderHud() {
   for (let p = 0; p < 2; p++) {
     const el = document.getElementById('panel' + p), k = KEY_LABEL[p];
-    const fighting = ['select', 'locked', 'resolve'].includes(S.phase), atk = p === S.attacker;
+    const fighting = ['select', 'locked', 'resolve', 'intro'].includes(S.phase), atk = p === S.attacker;
     const role = fighting ? `<span class="role ${atk ? 'atk' : 'def'}">${atk ? 'Attacking' : 'Defending'}</span>` : '';
     const title = S.phase === 'title' ? `Player ${p + 1}` : `P${p + 1} · ${pname(p)}`;
     let body;
@@ -393,7 +426,7 @@ function renderHud() {
     el.innerHTML = `<h2><span>${title}</span>${role}</h2>${body}`;
   }
   document.getElementById('logList').innerHTML = S.log.map(l =>
-    `<li>${l.turn}. <b class="p${l.a + 1}">P${l.a + 1}</b> ${l.atk} vs <b class="p${l.d + 1}">P${l.d + 1}</b> ${defName(l.def)} → ${l.res}</li>`
+    `<li>R${l.round}·${l.turn}. <b class="p${l.a + 1}">P${l.a + 1}</b> ${l.atk} vs <b class="p${l.d + 1}">P${l.d + 1}</b> ${defName(l.def)} → ${l.res}</li>`
   ).join('') || '<li>No turns yet.</li>';
 }
 
@@ -412,8 +445,114 @@ function drawBars() {
     px.rect(fx, y, fw, bh, GOLDC); if (fw > 0) px.rect(fx, y, fw, 1, GOLDL);
     px.label(`P${i + 1} ${pname(i)}`, i === 0 ? x : x + bw, y + bh + 3, PCOL[i], 1, i);
     px.label(String(S.hp[i]), i === 0 ? x + bw : x, y + bh + 3, CREAM, 1, 1 - i);
+    // rounds won, under the bar: a slot for each round needed, filled with a gold medallion once taken
+    for (let n = 0; n < ROUNDS_TO_WIN; n++) {
+      const cx = i === 0 ? x + 3 + n * 10 : x + bw - 4 - n * 10, cy = y + bh + 15, won = n < S.wins[i];
+      disc(px, cx, cy, 4, INK);
+      disc(px, cx, cy, 3, won ? GOLDC : C('#3c2c34'));
+      if (won) { px.rect(cx - 1, cy - 2, 2, 1, GOLDL); px.set(cx - 2, cy - 1, GOLDL); px.set(cx + 1, cy + 2, C('#8c5c18')); px.set(cx + 2, cy + 1, C('#8c5c18')); }
+    }
   }
-  px.label('TURN ' + S.turn, VW / 2, y + 1, CREAM, 1, 0.5);
+  // round indicators between the bars: one diamond per round, coloured by who took it; the current one glows
+  const cur = S.roundWinners.length, glow = Math.floor(performance.now() / 300) % 2;
+  for (let r = 0; r < ROUNDS_TO_WIN * 2 - 1; r++) {
+    const cx = VW / 2 + (r - 1) * 13, cy = y + 3, w = S.roundWinners[r];
+    const fill = w != null ? PCOL[w] : r === cur && S.phase !== 'over' ? (glow ? GOLDL : GOLDC) : C('#3c2c34');
+    diamond(cx, cy, 5, INK); diamond(cx, cy, 4, fill);
+    if (w != null || r === cur) px.set(cx - 1, cy - 2, WHITE);
+  }
+  px.label('ROUND ' + Math.min(S.round, ROUNDS_TO_WIN * 2 - 1), VW / 2, y + 11, GOLDL, 1, 0.5);
+  px.label('TURN ' + S.turn, VW / 2, y + 18, CREAM, 1, 0.5);
+}
+function diamond(cx, cy, r, c) { for (let dy = -r; dy <= r; dy++) { const w = r - Math.abs(dy); px.rect(cx - w, cy + dy, w * 2 + 1, 1, c); } }
+
+// ---------------------------------------------------------------- the round call
+// Big slanted arcade lettering. shade(u) colours each pixel row by its height in the glyph (0 top, 1 bottom).
+function bigText(s, x, y, sc, shade, slant = 0.28) {
+  const h = 5 * sc;
+  for (const ch of s.toUpperCase()) {
+    const g = FONT[ch] || FONT[' '];
+    for (let i = 0; i < 15; i++) {
+      if (g[i] !== '1') continue;
+      const gx = i % 3, gy = Math.floor(i / 3);
+      for (let k = 0; k < sc; k++) { const yy = gy * sc + k; px.rect(x + gx * sc + Math.round((h - yy) * slant), y + yy, sc, 1, shade(yy / h)); }
+    }
+    x += 4 * sc;
+  }
+}
+// outlined, with a hard drop shadow
+function heroText(s, x, y, sc, shade, edge = INK) {
+  const o = Math.max(2, Math.round(sc / 3));
+  bigText(s, x + o + 2, y + o + 2, sc, () => C('#1c0610'));
+  for (const [dx, dy] of [[-o, 0], [o, 0], [0, -o], [0, o], [-o, -o], [o, -o], [-o, o], [o, o]]) bigText(s, x + dx, y + dy, sc, () => edge);
+  bigText(s, x, y, sc, shade);
+}
+const ramp = (...stops) => u => { for (const [lim, c] of stops) if (u < lim) return c; return stops[stops.length - 1][1]; };
+const SILVER = ramp([0.42, WHITE], [0.58, C('#dce0ec')], [0.8, C('#a8b0cc')], [1.1, C('#7c86a8')]);
+const VIOLET = ramp([0.3, C('#f6e8ff')], [0.5, C('#d0a0ff')], [0.75, C('#9c5cf0')], [1.1, C('#6a2cc8')]);
+const GOLDEN = ramp([0.35, C('#fff4c0')], [0.55, GOLDL], [0.78, C('#f0a830')], [1.1, C('#c06018')]);
+const FIRE = ramp([0.3, C('#fff0b0')], [0.5, C('#f8c840')], [0.72, C('#f07828')], [1.1, C('#c42c2c')]);
+const easeOut = u => 1 - Math.pow(1 - Math.min(1, Math.max(0, u)), 3);
+const easeBack = u => { u = Math.min(1, Math.max(0, u)); const c = 2.2; return 1 + (c + 1) * Math.pow(u - 1, 3) + c * Math.pow(u - 1, 2); };
+
+// a waving banner of a player's colour, sweeping in from their corner of the screen toward the middle
+function streak(i, reach, e) {
+  const base = PCOL[i], dark = i === 0 ? C('#8c2418') : C('#1c4c98'), light = i === 0 ? C('#ff9a78') : C('#a8dcff');
+  for (let n = 0; n < reach; n++) {
+    const x = i === 0 ? n : VW - 1 - n;
+    const mid = 18 + n * 0.42 + Math.sin(n / 16 + e * 9 + i * 2) * 4, half = 15 - n * 0.03;
+    const top = Math.round(mid - half), bot = Math.round(mid + half);
+    px.rect(x, top, 1, 3, light);
+    px.rect(x, top + 3, 1, bot - top - 8, base);
+    px.rect(x, bot - 5, 1, 5, dark);
+    if ((n + Math.floor(e * 40)) % 23 < 2) px.rect(x, top + 5, 1, bot - top - 12, dark);    // folds in the cloth
+  }
+  // ragged leading edge
+  const n = reach, x = i === 0 ? n : VW - 1 - n, mid = 18 + n * 0.42;
+  px.dith(i === 0 ? x : x - 6, mid - 14, 7, 28, base, 6);
+}
+
+function drawRoundIntro(now) {
+  const I = S.intro; if (!I) return;
+  const e = window.FREEZE_INTRO ?? (now - I.t0) / 1000, out = Math.max(0, (e - 1.75) / 0.25);   // FREEZE_INTRO: hold one moment, for inspecting
+  px.dith(0, 0, VW, VH, INK, Math.round(7 * (1 - out)));
+  const reach = (VW / 2 + 30) * easeOut(e / 0.28) * (1 - easeOut(out));
+  streak(0, reach, e); streak(1, reach, e);
+  // speed lines racing across behind the lettering
+  for (let n = 0; n < 10; n++) {
+    const y = 60 + (n * 17) % 70, len = 20 + (n * 13) % 40, x = ((n * 97 + e * 900 * (n % 2 ? 1 : 1.4)) % (VW + 80)) - 40;
+    px.rect(n % 2 ? x : VW - x - len, y, len, 1, n % 3 ? CREAM : WHITE);
+  }
+  if (e < INTRO_FIGHT) {
+    // "ROUND" whips in from the left; the number slams down from huge, with a flash and a jolt
+    const A = I.final ? { s: 'FINAL', sc: 6, shade: GOLDEN } : { s: 'ROUND', sc: 6, shade: SILVER };
+    const B = I.final ? { s: 'ROUND', sc: 6, shade: SILVER } : { s: String(I.round), sc: 11, shade: VIOLET };
+    const wA = px.textW(A.s, A.sc), wB = px.textW(B.s, B.sc), gap = 12, base = 118;
+    const x0 = Math.round(VW / 2 - (wA + gap + wB) / 2);
+    const ax = x0 - (1 - easeBack((e - 0.08) / 0.22)) * 260;
+    heroText(A.s, Math.round(ax), base - 5 * A.sc, A.sc, A.shade);
+    const slam = (e - 0.34) / 0.12;
+    if (slam > 0) {
+      const sc = Math.max(B.sc, Math.round(B.sc * (1 + 0.9 * (1 - easeOut(slam))))), w = px.textW(B.s, sc);
+      const cx = x0 + wA + gap + wB / 2, flash = slam < 1.4 && Math.floor(slam * 6) % 2 === 0;
+      heroText(B.s, Math.round(cx - w / 2), base - 5 * sc, sc, flash ? () => WHITE : B.shade, I.final ? INK : C('#2c0c58'));
+      if (slam >= 1 && !I.shook) { I.shook = true; S.shake = 7; }
+    }
+  } else {
+    // FIGHT! bursts out of the middle
+    const f = (e - INTRO_FIGHT) / 0.12, sc = Math.max(9, Math.round(9 * (1 + 1.2 * (1 - easeOut(f))))), w = px.textW('FIGHT!', sc);
+    if (out > 0 && Math.floor(e * 14) % 2) return;
+    heroText('FIGHT!', Math.round(VW / 2 - w / 2), 120 - 5 * sc, sc, f < 0.6 ? () => WHITE : FIRE, C('#3c0808'));
+    if (f >= 1 && I.shook !== 'fight') { I.shook = 'fight'; S.shake = 9; }
+  }
+}
+function drawRoundEnd(now) {
+  const R = S.roundEnd; if (!R || S.banner) return;
+  const e = (now - R.t0) / 1000;
+  const sc = Math.max(4, Math.round(4 * (1 + 0.8 * (1 - easeOut(e / 0.15)))));
+  const text = pname(R.w) + ' WINS', w = px.textW(text, sc);
+  heroText(text, Math.round(VW / 2 - w / 2), 44, sc, R.w === 0 ? ramp([0.4, C('#ffc8b8')], [0.7, PCOL[0]], [1.1, C('#a02c1c')]) : ramp([0.4, C('#d0ecff')], [0.7, PCOL[1]], [1.1, C('#1c5cb0')]));
+  px.label(`ROUND ${S.round}`, VW / 2, 44 + 5 * sc + 8, CREAM, 2, 0.5);
 }
 
 function drawBurst(now) {
@@ -563,7 +702,6 @@ function frame(now) {
       px.label(S.ready[i] ? pname(i) : `< ${pname(i)} >`, x, y, CREAM, 2, 0.5);
       if (S.ready[i]) px.label('READY!', x, y + 14, GOLDL, 1, 0.5);
     }
-    if (S.phase === 'starting') px.label('FIGHT!', VW / 2, 60, WHITE, 5, 0.5);
   } else {
     drawBars();
     if ((S.phase === 'select' || S.phase === 'locked') && !S.banner) {   // wait for the last result to clear
@@ -576,9 +714,10 @@ function frame(now) {
     if (S.phase === 'over') {
       dim(5);
       px.label(pname(S.winner) + ' WINS', VW / 2, 60, PCOL[S.winner], 4, 0.5);
-      px.label(`PLAYER ${S.winner + 1}`, VW / 2, 46, CREAM, 1, 0.5);
-      if (Math.floor(now / 500) % 2) px.label('PRESS SPACE', VW / 2, 94, CREAM, 2, 0.5);
-    } else drawBanner(now);
+      px.label(`PLAYER ${S.winner + 1} TAKES THE MATCH`, VW / 2, 46, CREAM, 1, 0.5);
+      px.label(`${S.wins[S.winner]} - ${S.wins[1 - S.winner]}`, VW / 2, 88, GOLDL, 2, 0.5);
+      if (Math.floor(now / 500) % 2) px.label('PRESS SPACE', VW / 2, 108, CREAM, 2, 0.5);
+    } else { drawBanner(now); drawRoundEnd(now); drawRoundIntro(now); }
   }
 
   px.flush();
